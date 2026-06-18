@@ -162,6 +162,8 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("ACP subprocess integration"
     agent: Agent;
     files: Map<string, string> = new Map();
     receivedText: string = "";
+    // Records messageId per agent_message_chunk for duplicate-detection assertions.
+    messageIds: (string | null | undefined)[] = [];
     // Records for the AskUserQuestion elicitation test.
     elicitations: CreateElicitationRequest[] = [];
     permissionToolInputs: unknown[] = [];
@@ -225,6 +227,7 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("ACP subprocess integration"
           if (params.update.content.type === "text") {
             this.receivedText += params.update.content.text;
           }
+          this.messageIds.push(params.update.messageId);
           break;
         }
         case "available_commands_update":
@@ -429,6 +432,21 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("ACP subprocess integration"
     expect(picked).not.toEqual("");
     expect(client.takeReceivedText().toLowerCase()).toContain(picked.toLowerCase());
   }, 60000);
+
+  it("does not duplicate the assistant answer (no id-less streamed text)", async () => {
+    const { client, connection, newSessionResponse } = await setupTestSession(process.cwd());
+    // Unique marker — easy to count occurrences; fresh prompt (first turn => the
+    // turn-activation reset lands mid-stream and reproduces the bug on 0.47.0).
+    await connection.prompt({
+      prompt: [{ type: "text", text: "Reply with exactly this token and nothing else: ACPDUP-7Q2X" }],
+      sessionId: newSessionResponse.sessionId,
+    });
+    const text = client.takeReceivedText();
+    // (1) marker appears exactly once (RED on 0.47.0: appears twice)
+    expect(text.split("ACPDUP-7Q2X").length - 1).toBe(1);
+    // (2) root-cause signal: every message-chunk carries a messageId (RED on 0.47.0: deltas after reset are undefined)
+    expect(client.messageIds.every((m) => typeof m === "string" && m.length > 0)).toBe(true);
+  }, 30000);
 });
 
 describe("tool conversions", () => {
@@ -3772,6 +3790,30 @@ describe("assembled assistant text fallback", () => {
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
 
     // Still just the two streamed deltas — no duplicated assembled block.
+    expect(messageChunkTexts(updates)).toEqual(["hello ", "world"]);
+  });
+
+  it("dedupes streamed text even when the turn-activation reset lands before the first text delta", async () => {
+    const { agent, updates } = createMockAgentWithCapture();
+    // Critical ordering: the ECHO (activation → resetTurnScratch()) lands BEFORE
+    // the first textDelta, so on 0.47.0 resetTurnScratch() clears
+    // currentStreamMessageId before any delta is tagged.  The deltas then carry
+    // messageId=undefined, never enter streamedTextIds, and the assembled block
+    // is not filtered → duplicate.
+    // RED (0.47.0): ["hello ", "world", "hello world"]
+    // GREEN (after fix): ["hello ", "world"]
+    injectSessionEchoAt(agent, [
+      messageStart("msg-streamed"),
+      "ECHO",                                   // activation → resetTurnScratch() mid-stream
+      textDelta("hello "),
+      textDelta("world"),
+      assistantMessage("msg-streamed", [{ type: "text", text: "hello world" }]),
+      result(),
+      idle,
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
     expect(messageChunkTexts(updates)).toEqual(["hello ", "world"]);
   });
 
