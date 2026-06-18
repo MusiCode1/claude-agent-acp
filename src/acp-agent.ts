@@ -972,7 +972,6 @@ export class ClaudeAcpAgent implements Agent {
       lastAssistantError = undefined;
       lastRefusalExplanation = null;
       compactionInProgress = false;
-      currentStreamMessageId = undefined;
       stopReason = "end_turn";
       session.accumulatedUsage = {
         inputTokens: 0,
