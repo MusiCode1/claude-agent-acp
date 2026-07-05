@@ -1677,11 +1677,32 @@ export class ClaudeAcpAgent {
               case "hook_progress":
               case "hook_response":
               case "files_persisted":
+                break;
               case "task_started":
               case "task_notification":
               case "task_progress":
-              case "task_updated":
+              case "task_updated": {
+                // Lossless passthrough (slice-claude-subagent-adapter-fork):
+                // the upstream adapter dropped subagent (Task tool) lifecycle
+                // entirely. Forward the raw SDK frame verbatim under
+                // _meta.claudeCode.task — no mapping/normalization here, the
+                // FE/provider-contract decides how to render it. Envelope
+                // mirrors the terminal_output template (a bare tool_call_update
+                // carrying only _meta, no status — status is optional on
+                // ToolCallUpdate since @agentclientprotocol/sdk 1.1.0).
+                const toolUseId = "tool_use_id" in message ? message.tool_use_id : undefined;
+                await this.client.sessionUpdate({
+                  sessionId: message.session_id,
+                  update: {
+                    sessionUpdate: "tool_call_update",
+                    // task_updated carries only task_id (no tool_use_id) —
+                    // fall back to it so the frame still lands on a toolCallId.
+                    toolCallId: toolUseId ?? message.task_id,
+                    _meta: { claudeCode: { task: message } },
+                  },
+                });
                 break;
+              }
               case "worker_shutting_down":
                 // A Remote Control worker announced a graceful teardown. This is a
                 // live-tail signal for remote clients to explain why a session went

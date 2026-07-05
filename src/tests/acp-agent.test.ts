@@ -6920,3 +6920,196 @@ describe("agent selection config option", () => {
     });
   });
 });
+
+describe("task_* lifecycle passthrough", () => {
+  // Lossless passthrough (slice-claude-subagent-adapter-fork, commit 1): the
+  // upstream adapter used to `break` on all four task_* system subtypes,
+  // silently dropping subagent (Task tool) lifecycle. This suite pins the
+  // fork's replacement: each subtype is forwarded as a `tool_call_update`
+  // carrying the raw SDK frame verbatim under `_meta.claudeCode.task` — no
+  // mapping/normalization, the FE/provider-contract decides rendering.
+  function createMockAgentWithCapture() {
+    const updates: any[] = [];
+    const mockClient = {
+      sessionUpdate: async (notification: any) => {
+        updates.push(notification);
+      },
+    } as unknown as AcpClient;
+    const agent = new ClaudeAcpAgent(mockClient, { log: () => {}, error: () => {} });
+    return { agent, updates };
+  }
+
+  function injectSession(agent: ClaudeAcpAgent, messages: any[]) {
+    const input = new Pushable<any>();
+    async function* messageGenerator() {
+      const iter = input[Symbol.asyncIterator]();
+      const { value: userMessage, done } = await iter.next();
+      if (!done && userMessage) {
+        yield {
+          type: "user",
+          message: userMessage.message,
+          parent_tool_use_id: null,
+          uuid: userMessage.uuid,
+          session_id: "test-session",
+          isReplay: true,
+        };
+      }
+      yield* messages;
+    }
+    agent.sessions["test-session"] = mockSessionState({
+      query: wrapQuery(messageGenerator()),
+      input,
+    });
+  }
+
+  function createResult() {
+    return {
+      type: "result" as const,
+      subtype: "success" as const,
+      stop_reason: "end_turn",
+      is_error: false,
+      result: "",
+      errors: [],
+      duration_ms: 0,
+      duration_api_ms: 0,
+      num_turns: 1,
+      total_cost_usd: 0,
+      usage: {
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      },
+      modelUsage: {},
+      permission_denials: [],
+      uuid: randomUUID(),
+      session_id: "test-session",
+    };
+  }
+
+  it("forwards task_started/task_progress/task_notification as tool_call_update keyed by tool_use_id", async () => {
+    const { agent, updates } = createMockAgentWithCapture();
+
+    const taskStarted = {
+      type: "system" as const,
+      subtype: "task_started" as const,
+      task_id: "task-1",
+      tool_use_id: "toolu_task1",
+      description: "Investigate flaky test",
+      subagent_type: "general-purpose",
+      task_type: "local_agent",
+      prompt: "Investigate the flaky test in acp-agent.test.ts",
+      uuid: randomUUID(),
+      session_id: "test-session",
+    };
+    const taskProgress = {
+      type: "system" as const,
+      subtype: "task_progress" as const,
+      task_id: "task-1",
+      tool_use_id: "toolu_task1",
+      description: "Investigate flaky test",
+      subagent_type: "general-purpose",
+      usage: { total_tokens: 120, tool_uses: 2, duration_ms: 4000 },
+      last_tool_name: "Read",
+      uuid: randomUUID(),
+      session_id: "test-session",
+    };
+    const taskNotification = {
+      type: "system" as const,
+      subtype: "task_notification" as const,
+      task_id: "task-1",
+      tool_use_id: "toolu_task1",
+      status: "completed" as const,
+      output_file: "/tmp/task-1-output.md",
+      summary: "Found the root cause",
+      uuid: randomUUID(),
+      session_id: "test-session",
+    };
+
+    injectSession(agent, [
+      taskStarted,
+      taskProgress,
+      taskNotification,
+      createResult(),
+      { type: "system", subtype: "session_state_changed", state: "idle" },
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+    const taskUpdates = updates.filter((u: any) => u.update?._meta?.claudeCode?.task);
+    expect(taskUpdates).toHaveLength(3);
+
+    expect(taskUpdates[0].update).toMatchObject({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "toolu_task1",
+      _meta: { claudeCode: { task: taskStarted } },
+    });
+    expect(taskUpdates[1].update).toMatchObject({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "toolu_task1",
+      _meta: { claudeCode: { task: taskProgress } },
+    });
+    expect(taskUpdates[2].update).toMatchObject({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "toolu_task1",
+      _meta: { claudeCode: { task: taskNotification } },
+    });
+    // No `status` field — this mirrors the terminal_output template (a bare
+    // tool_call_update carrying only _meta), not tool_progress (which carries
+    // status: "in_progress"). status is optional on ToolCallUpdate (SDK 1.1.0).
+    expect(taskUpdates[0].update.status).toBeUndefined();
+  });
+
+  it("falls back to task_id for toolCallId on task_updated (no tool_use_id on the frame)", async () => {
+    const { agent, updates } = createMockAgentWithCapture();
+
+    const taskUpdated = {
+      type: "system" as const,
+      subtype: "task_updated" as const,
+      task_id: "task-2",
+      patch: { status: "completed" as const, end_time: Date.now() },
+      uuid: randomUUID(),
+      session_id: "test-session",
+    };
+
+    injectSession(agent, [
+      taskUpdated,
+      createResult(),
+      { type: "system", subtype: "session_state_changed", state: "idle" },
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+    const taskUpdates = updates.filter((u: any) => u.update?._meta?.claudeCode?.task);
+    expect(taskUpdates).toHaveLength(1);
+    expect(taskUpdates[0].update).toMatchObject({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "task-2",
+      _meta: { claudeCode: { task: taskUpdated } },
+    });
+  });
+
+  it("keeps forwarding the hook_*/files_persisted neighbors as no-ops (regression: shared break must survive the split)", async () => {
+    const { agent, updates } = createMockAgentWithCapture();
+
+    injectSession(agent, [
+      { type: "system", subtype: "hook_started", session_id: "test-session" },
+      { type: "system", subtype: "hook_progress", session_id: "test-session" },
+      { type: "system", subtype: "hook_response", session_id: "test-session" },
+      { type: "system", subtype: "files_persisted", session_id: "test-session" },
+      createResult(),
+      { type: "system", subtype: "session_state_changed", state: "idle" },
+    ]);
+
+    const response = await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "hi" }],
+    });
+
+    // The hook_*/files_persisted neighbors are still intentionally dropped
+    // (unaffected by the task_* passthrough) — the turn must still complete
+    // cleanly, proving the case block split didn't break their shared break.
+    expect(response.stopReason).toBe("end_turn");
+    expect(updates.filter((u: any) => u.update?._meta?.claudeCode?.task)).toHaveLength(0);
+  });
+});
