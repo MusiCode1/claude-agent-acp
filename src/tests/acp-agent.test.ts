@@ -4870,11 +4870,15 @@ describe("assembled assistant text fallback", () => {
     ]);
   });
 
-  it("does not leak subagent assistant text into the top-level feed", async () => {
+  it("forwards subagent assistant text tagged with parentToolUseId (slice-claude-subagent-adapter-fork, commit 2)", async () => {
     const { agent, updates } = createMockAgentWithCapture();
     // Subagent assistant messages (parent_tool_use_id !== null) are never
-    // streamed live; their text/thinking is internal to the tool call and must
-    // stay filtered out, not surface as a fallback chunk.
+    // streamed live, so there's no dedupe to do — the content now flows
+    // through verbatim (lossless passthrough) instead of being dropped.
+    // toAcpNotifications tags it with _meta.claudeCode.parentToolUseId, which
+    // is what keeps it from leaking into the top-level feed as if it were the
+    // main assistant's own text — see the "subagent prose passthrough"
+    // describe block below for the dedicated coverage of that tagging.
     injectSession(agent, [
       assistantMessage(
         "msg-subagent",
@@ -4887,8 +4891,9 @@ describe("assembled assistant text fallback", () => {
 
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
 
-    expect(messageChunkTexts(updates)).toEqual([]);
-    expect(thoughtChunkTexts(updates)).toEqual([]);
+    expect(messageChunkTexts(updates)).toEqual(["subagent internal prose"]);
+    const chunk = updates.find((u) => u.update?.sessionUpdate === "agent_message_chunk");
+    expect(chunk.update._meta?.claudeCode?.parentToolUseId).toBe("tool_use_1");
   });
 
   it("forwards distinct blocks that a gateway splits across same-id messages", async () => {
@@ -7111,5 +7116,150 @@ describe("task_* lifecycle passthrough", () => {
     // cleanly, proving the case block split didn't break their shared break.
     expect(response.stopReason).toBe("end_turn");
     expect(updates.filter((u: any) => u.update?._meta?.claudeCode?.task)).toHaveLength(0);
+  });
+});
+
+describe("subagent prose passthrough", () => {
+  // Lossless passthrough (slice-claude-subagent-adapter-fork, commit 2): the
+  // upstream adapter filtered text/thinking out of subagent assistant
+  // messages ("keep dropping it so subagent prose doesn't leak into the
+  // top-level feed"). The fork forwards the content verbatim instead —
+  // toAcpNotifications already tags every chunk with
+  // `_meta.claudeCode.parentToolUseId` (unchanged), which is what lets the
+  // FE distinguish/nest subagent prose without it leaking as top-level.
+  const ZERO_USAGE = {
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+  };
+
+  function createMockAgentWithCapture() {
+    const updates: any[] = [];
+    const mockClient = {
+      sessionUpdate: async (notification: any) => {
+        updates.push(notification);
+      },
+    } as unknown as AcpClient;
+    const agent = new ClaudeAcpAgent(mockClient, { log: () => {}, error: () => {} });
+    return { agent, updates };
+  }
+
+  function assistantMessage(apiId: string, content: any[], parentToolUseId: string | null = null) {
+    return {
+      type: "assistant" as const,
+      parent_tool_use_id: parentToolUseId,
+      uuid: randomUUID(),
+      session_id: "test-session",
+      message: {
+        id: apiId,
+        role: "assistant" as const,
+        model: "claude-sonnet-4-20250514",
+        content,
+        usage: ZERO_USAGE,
+      },
+    };
+  }
+
+  function result() {
+    return {
+      type: "result" as const,
+      subtype: "success" as const,
+      stop_reason: "end_turn",
+      is_error: false,
+      result: "",
+      errors: [],
+      duration_ms: 0,
+      duration_api_ms: 0,
+      num_turns: 1,
+      total_cost_usd: 0,
+      usage: ZERO_USAGE,
+      modelUsage: {},
+      permission_denials: [],
+      uuid: randomUUID(),
+      session_id: "test-session",
+    };
+  }
+
+  const idle = { type: "system", subtype: "session_state_changed", state: "idle" };
+
+  function injectSession(agent: ClaudeAcpAgent, messages: any[]) {
+    const input = new Pushable<any>();
+    async function* messageGenerator() {
+      const iter = input[Symbol.asyncIterator]();
+      const { value: userMessage, done } = await iter.next();
+      if (!done && userMessage) {
+        yield {
+          type: "user",
+          message: userMessage.message,
+          parent_tool_use_id: null,
+          uuid: userMessage.uuid,
+          session_id: "test-session",
+          isReplay: true,
+        };
+      }
+      yield* messages;
+    }
+    agent.sessions["test-session"] = mockSessionState({
+      query: wrapQuery(messageGenerator()),
+      input,
+    });
+  }
+
+  function messageChunks(updates: any[]) {
+    return updates.filter((u) => u.update?.sessionUpdate === "agent_message_chunk");
+  }
+
+  function thoughtChunks(updates: any[]) {
+    return updates.filter((u) => u.update?.sessionUpdate === "agent_thought_chunk");
+  }
+
+  it("forwards subagent text/thinking instead of dropping it, tagged with parentToolUseId", async () => {
+    const { agent, updates } = createMockAgentWithCapture();
+
+    injectSession(agent, [
+      assistantMessage(
+        "msg-subagent",
+        [
+          { type: "text", text: "Subagent found the root cause" },
+          { type: "thinking", thinking: "private subagent reasoning" },
+        ],
+        "toolu_parent1",
+      ),
+      result(),
+      idle,
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+    const msgChunks = messageChunks(updates);
+    const thoughtChunksList = thoughtChunks(updates);
+
+    // Not dropped (the old filter would have left both lists empty).
+    expect(msgChunks).toHaveLength(1);
+    expect(msgChunks[0].update.content.text).toBe("Subagent found the root cause");
+    expect(thoughtChunksList).toHaveLength(1);
+    expect(thoughtChunksList[0].update.content.text).toBe("private subagent reasoning");
+
+    // Tagged so the FE can nest/attribute it — this is what prevents leakage.
+    expect(msgChunks[0].update._meta?.claudeCode?.parentToolUseId).toBe("toolu_parent1");
+    expect(thoughtChunksList[0].update._meta?.claudeCode?.parentToolUseId).toBe("toolu_parent1");
+  });
+
+  it("does not tag top-level (parent_tool_use_id: null) content with parentToolUseId (no leak/mistagging)", async () => {
+    const { agent, updates } = createMockAgentWithCapture();
+
+    injectSession(agent, [
+      assistantMessage("msg-top-level", [{ type: "text", text: "Top-level answer" }], null),
+      result(),
+      idle,
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+    const msgChunks = messageChunks(updates);
+    expect(msgChunks).toHaveLength(1);
+    expect(msgChunks[0].update.content.text).toBe("Top-level answer");
+    expect(msgChunks[0].update._meta?.claudeCode?.parentToolUseId).toBeUndefined();
   });
 });

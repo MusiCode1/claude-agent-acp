@@ -2333,15 +2333,15 @@ export class ClaudeAcpAgent {
               // Consumed: reset so the next message's blocks accumulate fresh and
               // the record stays bounded to the in-flight message.
               streamedBlocks.length = 0;
-            } else if (message.type === "assistant") {
-              // Subagent assistant message (`parent_tool_use_id !== null`). It is
-              // never streamed live and its text/thinking is internal to the tool
-              // call — keep dropping it so subagent prose doesn't leak into the
-              // top-level feed.
-              content = message.message.content.filter(
-                (item) => item.type !== "text" && item.type !== "thinking",
-              );
             } else {
+              // Subagent assistant message (`parent_tool_use_id !== null`) now
+              // flows through verbatim (slice-claude-subagent-adapter-fork,
+              // commit 2 — lossless passthrough). It is never streamed live, so
+              // there is no dedupe to do here (unlike the top-level branch
+              // above). toAcpNotifications already tags every chunk with
+              // `_meta.claudeCode.parentToolUseId` below, which is what keeps
+              // this from leaking into the top-level feed — the FE/
+              // provider-contract decides how to nest/render it.
               content = message.message.content;
             }
 
