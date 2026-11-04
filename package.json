@@ -27,6 +27,7 @@
     "package.json"
   ],
   "scripts": {
+    "prepare": "npm run build",
     "build": "tsc",
     "build:binary": "node scripts/build-binary.mjs",
     "smoke:binary": "node scripts/smoke-binary.mjs",
